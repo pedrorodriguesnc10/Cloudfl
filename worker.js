@@ -1,7 +1,7 @@
 // PondusApp - estimativa de macros por IA (Cloudflare Worker + Workers AI)
 // Não contém chave nenhuma. A IA vem da "binding" chamada AI (configurada no painel).
 const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct']; // tenta em ordem até um funcionar
-const ALLOWED = ['.github.io'];                  // só aceita pedidos de sites github.io (aperte depois para o seu endereço exato)
+const HOST = 'pedrorodriguesnc10.github.io';                  // só aceita pedidos de sites github.io (aperte depois para o seu endereço exato)
 const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto extra, neste formato exato: ' +
   '{"nome":"...","liquido":false,"kcal100":0,"p100":0,"c100":0,"g100":0,"peso_unidade_g":null}. ' +
   'Todos os valores nutricionais são por 100 g (ou por 100 ml se liquido=true), como na tabela nutricional de um rótulo: kcal100 em quilocalorias; p100, c100, g100 = proteína, carboidrato e gordura em gramas. ' +
@@ -13,11 +13,11 @@ const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto ext
   'Seja realista; se não souber o produto exato, estime pelo tipo de alimento.';
 
 function cors(origin) {
-  return { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  return { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type', 'Vary': 'Origin', 'Content-Type': 'application/json; charset=utf-8' };
 }
 function okOrigin(o) {
-  try { const h = new URL(o).hostname; return h === 'localhost' || ALLOWED.some(s => h.endsWith(s)); } catch (e) { return false; }
+  try { const h = new URL(o).hostname; return h === HOST; } catch (e) { return false; }
 }
 function num(v, max) { const n = Number(String(v).replace(',', '.')); return isFinite(n) && n >= 0 && n <= max ? Math.round(n * 10) / 10 : null; }
 function parse(txt) {
@@ -30,7 +30,7 @@ function parse(txt) {
   if (k > 20 && Math.abs(est - k) > Math.max(40, 0.35 * k)) return null;
   let w = Number(String(j.peso_unidade_g == null ? '' : j.peso_unidade_g).replace(',', '.'));
   const liquido = j.liquido === true || j.liquido === 'true';
-  return build({ nome: String(j.nome || '').slice(0, 80), k100: k, p100: p, c100: c, g100: g, ml: liquido }, w);
+  return build({ nome: (n => n.charAt(0).toUpperCase() + n.slice(1))(String(j.nome || '').trim().slice(0, 80)), k100: k, p100: p, c100: c, g100: g, ml: liquido }, w);
 }
 function build(base, w) {
   if (!(isFinite(w) && w >= 2 && w <= 600)) w = null;
@@ -57,6 +57,23 @@ export default {
   async fetch(req, env) {
     const origin = req.headers.get('Origin') || '';
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(okOrigin(origin) ? origin : 'null') });
+    if (req.method === 'GET' && okOrigin(origin)) {
+      const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
+      if (!env.USDA_KEY || uq.length < 2) return new Response('{"res":[]}', { headers: cors(origin) });
+      try {
+        const en = await env.AI.run(MODELS[0], { messages: [{ role: 'system', content: 'Traduza o nome do alimento para inglês (termo curto, como no banco USDA). Responda só com o termo.' }, { role: 'user', content: uq }], max_tokens: 20, temperature: 0 });
+        const term = String((en && (en.response || en.result)) || uq).replace(/[^\w ,'-]/g, ' ').trim().slice(0, 60) || uq;
+        const r = await fetch('https://api.nal.usda.gov/fdc/v1/foods/search?api_key=' + env.USDA_KEY + '&pageSize=10&dataType=Foundation,SR%20Legacy&query=' + encodeURIComponent(term));
+        const j = await r.json(), res = [];
+        for (const f of (j.foods || [])) {
+          const g = {}; for (const n of (f.foodNutrients || [])) g[n.nutrientNumber] = n.value;
+          const k = g['208'] != null ? g['208'] : g['957'];
+          if (k == null) continue;
+          res.push({ name: f.description, k: Math.round(k), p: Math.round((g['203'] || 0) * 10) / 10, c: Math.round((g['205'] || 0) * 10) / 10, g: Math.round((g['204'] || 0) * 10) / 10, serv: 0 });
+        }
+        return new Response(JSON.stringify({ res }), { headers: cors(origin) });
+      } catch (e) { return new Response('{"res":[]}', { headers: cors(origin) }); }
+    }
     if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') });
     let q = ''; try { q = String((await req.json()).q || '').trim().slice(0, 120); } catch (e) {}
     if (q.length < 2) return new Response('{"erro":"consulta_vazia"}', { status: 400, headers: cors(origin) });
