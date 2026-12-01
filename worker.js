@@ -1,7 +1,7 @@
 // PondusApp - estimativa de macros por IA (Cloudflare Worker + Workers AI)
 // Não contém chave nenhuma. A IA vem da "binding" chamada AI (configurada no painel).
 const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct']; // tenta em ordem até um funcionar
-const HOST = 'pedrorodriguesnc10.github.io';                  // só aceita pedidos de sites github.io (aperte depois para o seu endereço exato)
+const HOSTS = ['pondusapp.pages.dev', 'pedrorodriguesnc10.github.io'];   // só aceita pedidos do app (endereço novo + antigo durante a troca)
 const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto extra, neste formato exato: ' +
   '{"nome":"...","liquido":false,"kcal100":0,"p100":0,"c100":0,"g100":0,"peso_unidade_g":null}. ' +
   'Todos os valores nutricionais são por 100 g (ou por 100 ml se liquido=true), como na tabela nutricional de um rótulo: kcal100 em quilocalorias; p100, c100, g100 = proteína, carboidrato e gordura em gramas. ' +
@@ -17,7 +17,7 @@ function cors(origin) {
     'Access-Control-Allow-Headers': 'Content-Type', 'Vary': 'Origin', 'Content-Type': 'application/json; charset=utf-8' };
 }
 function okOrigin(o) {
-  try { const h = new URL(o).hostname; return h === HOST; } catch (e) { return false; }
+  try { const h = new URL(o).hostname; return HOSTS.indexOf(h) >= 0; } catch (e) { return false; }
 }
 function num(v, max) { const n = Number(String(v).replace(',', '.')); return isFinite(n) && n >= 0 && n <= max ? Math.round(n * 10) / 10 : null; }
 function parse(txt) {
