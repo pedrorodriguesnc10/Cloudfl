@@ -8,6 +8,7 @@ const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto ext
   'peso_unidade_g = peso em gramas de UMA unidade típica quando o alimento é contado por unidade (bombom, ovo, banana, biscoito, fatia de pão, lata); use null quando não é contado por unidade (arroz, carne, leite). ' +
   'Exemplos de formato: arroz branco cozido -> {"nome":"Arroz branco cozido","liquido":false,"kcal100":130,"p100":2.5,"c100":28,"g100":0.3,"peso_unidade_g":null}; ' +
   'ovo cozido -> {"nome":"Ovo cozido","liquido":false,"kcal100":155,"p100":13,"c100":1.1,"g100":11,"peso_unidade_g":50}; ' +
+  'bombom de chocolate -> {"nome":"Bombom de chocolate","liquido":false,"kcal100":540,"p100":6,"c100":58,"g100":31,"peso_unidade_g":12}; ' +
   'leite integral -> {"nome":"Leite integral","liquido":true,"kcal100":61,"p100":3.2,"c100":4.8,"g100":3.3,"peso_unidade_g":null}. ' +
   'Seja realista; se não souber o produto exato, estime pelo tipo de alimento.';
 
@@ -29,11 +30,28 @@ function parse(txt) {
   if (k > 20 && Math.abs(est - k) > Math.max(40, 0.35 * k)) return null;
   let w = Number(String(j.peso_unidade_g == null ? '' : j.peso_unidade_g).replace(',', '.'));
   const liquido = j.liquido === true || j.liquido === 'true';
+  return build({ nome: String(j.nome || '').slice(0, 80), k100: k, p100: p, c100: c, g100: g, ml: liquido }, w);
+}
+function build(base, w) {
   if (!(isFinite(w) && w >= 2 && w <= 600)) w = null;
   const f = w ? w / 100 : 1, r1 = x => Math.round(x * 10) / 10;
-  const base = { nome: String(j.nome || '').slice(0, 80), k100: k, p100: p, c100: c, g100: g, peso: w, ml: liquido };
-  if (w) return Object.assign(base, { un: 'un', kcal: Math.round(k * f), p: r1(p * f), c: r1(c * f), g: r1(g * f) });
-  return Object.assign(base, { un: liquido ? 'ml' : 'g', kcal: k, p, c, g });
+  const o = Object.assign({}, base, { ver: 2, peso: w });
+  if (w) return Object.assign(o, { un: 'un', kcal: Math.round(base.k100 * f), p: r1(base.p100 * f), c: r1(base.c100 * f), g: r1(base.g100 * f) });
+  return Object.assign(o, { un: base.ml ? 'ml' : 'g', kcal: base.k100, p: base.p100, c: base.c100, g: base.g100 });
+}
+async function unitWeight(env, q) {
+  for (const model of MODELS) {
+    try {
+      const r = await env.AI.run(model, { messages: [
+        { role: 'system', content: 'Responda SOMENTE com JSON: {"por_unidade":true,"peso_g":0}. por_unidade=true se esse alimento é normalmente consumido contado em unidades (bombom, ovo, banana, biscoito, fatia de pão, lata, pedaço); peso_g = peso em gramas de UMA unidade típica. Se não é contado por unidade, por_unidade=false e peso_g=0. Exemplos: "bombom de chocolate" -> {"por_unidade":true,"peso_g":12}; "ovo cozido" -> {"por_unidade":true,"peso_g":50}; "arroz cozido" -> {"por_unidade":false,"peso_g":0}.' },
+        { role: 'user', content: 'Alimento: ' + q }], max_tokens: 40, temperature: 0.1 });
+      const raw = r && (r.response !== undefined ? r.response : r.result);
+      const j = raw && typeof raw === 'object' ? raw : JSON.parse(String(raw).match(/\{[\s\S]*\}/)[0]);
+      if (j.por_unidade === true || j.por_unidade === 'true') { const w = Number(j.peso_g); if (w >= 2 && w <= 600) return w; }
+      return null;
+    } catch (e) { /* tenta o próximo modelo */ }
+  }
+  return null;
 }
 export default {
   async fetch(req, env) {
@@ -47,7 +65,8 @@ export default {
       try {
         const r = await env.AI.run(model, { messages: [{ role: 'system', content: SYS }, { role: 'user', content: 'Alimento: ' + q }], max_tokens: 120, temperature: 0.1 });
         const raw = r && (r.response !== undefined ? r.response : r.result);
-        const out = parse(raw);
+        let out = parse(raw);
+        if (out && !out.peso && !out.ml) { const w = await unitWeight(env, q); if (w) out = build(out, w); }
         if (out) return new Response(JSON.stringify(out), { headers: cors(origin) });
         lastRaw = typeof raw === 'string' ? raw : JSON.stringify(raw);
         lastErr = 'resposta_invalida';
