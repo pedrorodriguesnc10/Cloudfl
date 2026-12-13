@@ -75,16 +75,20 @@ export class Push extends DurableObject {
   }
   async schedule(ep, at) { await this.ctx.storage.put('ep', ep); await this.ctx.storage.setAlarm(at); return true; }
   async cancel() { await this.ctx.storage.deleteAlarm(); return true; }
-  async alarm() {
-    const ep = await this.ctx.storage.get('ep'); if (!ep) return;
+  async alarm() { const ep = await this.ctx.storage.get('ep'); if (ep) await this.send(ep); }
+  async send(ep) {
     const k = await this.env.PUSH.get(this.env.PUSH.idFromName('vapid-keys')).keys();
     const key = await crypto.subtle.importKey('jwk', k.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     const head = b64uStr(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
     const body = b64uStr(JSON.stringify({ aud: new URL(ep).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: 'https://pondusapp.pages.dev' }));
     const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(head + '.' + body));
     const r = await fetch(ep, { method: 'POST', headers: { TTL: '60', Urgency: 'high', Authorization: 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + k.pub } });
-    if (r.status === 404 || r.status === 410) await this.ctx.storage.deleteAll();
+    const txt = r.status >= 300 ? (await r.text()).slice(0, 160) : '';
+    await this.ctx.storage.put('last', { at: Date.now(), status: r.status, txt });
+    if (r.status === 404 || r.status === 410) await this.ctx.storage.delete('ep');
+    return { status: r.status, txt };
   }
+  async last() { return (await this.ctx.storage.get('last')) || null; }
 }
 async function pushRoute(req, env, path, origin) {
   const h = cors(origin);
@@ -93,6 +97,8 @@ async function pushRoute(req, env, path, origin) {
   const ep = String(j.ep || ''); if (!okEndpoint(ep)) return new Response('{"erro":"endpoint"}', { status: 400, headers: h });
   const stub = env.PUSH.get(env.PUSH.idFromName(await hashHex(ep)));
   if (path === '/push/cancel') { await stub.cancel(); return new Response('{"ok":true}', { headers: h }); }
+  if (path === '/push/test') { const r = await stub.send(ep); return new Response(JSON.stringify(r), { headers: h }); }
+  if (path === '/push/last') { return new Response(JSON.stringify(await stub.last()), { headers: h }); }
   const at = Number(j.at), now = Date.now();
   if (!(at > now - 5000 && at < now + 15 * 60000)) return new Response('{"erro":"hora"}', { status: 400, headers: h });
   await stub.schedule(ep, Math.max(at, now + 1000)); return new Response('{"ok":true}', { headers: h });
