@@ -1,3 +1,4 @@
+import { DurableObject } from 'cloudflare:workers';
 // PondusApp - estimativa de macros por IA (Cloudflare Worker + Workers AI)
 // Não contém chave nenhuma. A IA vem da "binding" chamada AI (configurada no painel).
 const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct']; // tenta em ordem até um funcionar
@@ -53,10 +54,55 @@ async function unitWeight(env, q) {
   }
   return null;
 }
+
+// ===== Aviso de fim de descanso (Web Push sem conteúdo, chaves VAPID geradas e guardadas no próprio Durable Object) =====
+const PUSH_HOSTS = ['web.push.apple.com', 'fcm.googleapis.com', 'updates.push.services.mozilla.com'];
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64uStr = s => b64u(new TextEncoder().encode(s));
+function okEndpoint(ep) {
+  try { const u = new URL(ep); return u.protocol === 'https:' && PUSH_HOSTS.some(h => u.hostname === h || u.hostname.endsWith('.' + h) || u.hostname.endsWith('.notify.windows.com')); } catch (e) { return false; }
+}
+async function hashHex(s) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join(''); }
+export class Push extends DurableObject {
+  async keys() {
+    let k = await this.ctx.storage.get('vapid');
+    if (!k) {
+      const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+      k = { priv: await crypto.subtle.exportKey('jwk', kp.privateKey), pub: b64u(await crypto.subtle.exportKey('raw', kp.publicKey)) };
+      await this.ctx.storage.put('vapid', k);
+    }
+    return k;
+  }
+  async schedule(ep, at) { await this.ctx.storage.put('ep', ep); await this.ctx.storage.setAlarm(at); return true; }
+  async cancel() { await this.ctx.storage.deleteAlarm(); return true; }
+  async alarm() {
+    const ep = await this.ctx.storage.get('ep'); if (!ep) return;
+    const k = await this.env.PUSH.get(this.env.PUSH.idFromName('vapid-keys')).keys();
+    const key = await crypto.subtle.importKey('jwk', k.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    const head = b64uStr(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+    const body = b64uStr(JSON.stringify({ aud: new URL(ep).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: 'https://pondusapp.pages.dev' }));
+    const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(head + '.' + body));
+    const r = await fetch(ep, { method: 'POST', headers: { TTL: '60', Urgency: 'high', Authorization: 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + k.pub } });
+    if (r.status === 404 || r.status === 410) await this.ctx.storage.deleteAll();
+  }
+}
+async function pushRoute(req, env, path, origin) {
+  const h = cors(origin);
+  if (path === '/push/key') { const k = await env.PUSH.get(env.PUSH.idFromName('vapid-keys')).keys(); return new Response(JSON.stringify({ key: k.pub }), { headers: h }); }
+  let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
+  const ep = String(j.ep || ''); if (!okEndpoint(ep)) return new Response('{"erro":"endpoint"}', { status: 400, headers: h });
+  const stub = env.PUSH.get(env.PUSH.idFromName(await hashHex(ep)));
+  if (path === '/push/cancel') { await stub.cancel(); return new Response('{"ok":true}', { headers: h }); }
+  const at = Number(j.at), now = Date.now();
+  if (!(at > now - 5000 && at < now + 15 * 60000)) return new Response('{"erro":"hora"}', { status: 400, headers: h });
+  await stub.schedule(ep, Math.max(at, now + 1000)); return new Response('{"ok":true}', { headers: h });
+}
 export default {
   async fetch(req, env) {
     const origin = req.headers.get('Origin') || '';
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(okOrigin(origin) ? origin : 'null') });
+    const path = new URL(req.url).pathname;
+    if (path.startsWith('/push/')) { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await pushRoute(req, env, path, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'push', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
     if (req.method === 'GET' && okOrigin(origin)) {
       const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
       if (!env.USDA_KEY || uq.length < 2) return new Response('{"res":[]}', { headers: cors(origin) });

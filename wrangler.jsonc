@@ -2,5 +2,7 @@
   "name": "pondus-ia",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
-  "ai": { "binding": "AI" }
+  "ai": { "binding": "AI" },
+  "durable_objects": { "bindings": [ { "name": "PUSH", "class_name": "Push" } ] },
+  "migrations": [ { "tag": "v1", "new_sqlite_classes": [ "Push" ] } ]
 }
