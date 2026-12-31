@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 // PondusApp - estimativa de macros por IA (Cloudflare Worker + Workers AI)
 // Não contém chave nenhuma. A IA vem da "binding" chamada AI (configurada no painel).
-const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct']; // tenta em ordem até um funcionar
+const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct', '@cf/meta/llama-3.1-8b-instruct-fast', '@cf/meta/llama-3.3-70b-instruct-fp8-fast']; // tenta em ordem até um funcionar (os dois últimos são reservas que continuam ativas na Cloudflare)
 const HOSTS = ['pondusapp.pages.dev', 'pedrorodriguesnc10.github.io'];   // só aceita pedidos do app (endereço novo + antigo durante a troca)
 const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto extra, neste formato exato: ' +
   '{"nome":"...","liquido":false,"kcal100":0,"p100":0,"c100":0,"g100":0,"peso_unidade_g":null}. ' +
@@ -18,7 +18,7 @@ function cors(origin) {
     'Access-Control-Allow-Headers': 'Content-Type', 'Vary': 'Origin', 'Content-Type': 'application/json; charset=utf-8' };
 }
 function okOrigin(o) {
-  try { const h = new URL(o).hostname; return HOSTS.indexOf(h) >= 0; } catch (e) { return false; }
+  try { const h = new URL(o).hostname; return HOSTS.indexOf(h) >= 0 || /^[a-z0-9-]+\.pondusapp\.pages\.dev$/.test(h); } catch (e) { return false; }   // + versões de teste do próprio projeto (ramo.pondusapp.pages.dev)
 }
 function num(v, max) { const n = Number(String(v).replace(',', '.')); return isFinite(n) && n >= 0 && n <= max ? Math.round(n * 10) / 10 : null; }
 function parse(txt) {
@@ -103,12 +103,69 @@ async function pushRoute(req, env, path, origin) {
   if (!(at > now - 5000 && at < now + 15 * 60000)) return new Response('{"erro":"hora"}', { status: 400, headers: h });
   await stub.schedule(ep, Math.max(at, now + 1000)); return new Response('{"ok":true}', { headers: h });
 }
+// ===== Foto do prato: IA de visão estima os alimentos e as porções =====
+const VMODELS = ['@cf/google/gemma-4-26b-a4b-it', '@cf/meta/llama-4-scout-17b-16e-instruct'];   // modelos com visão ativos na Cloudflare (dez/2026)
+const VSYS = 'Você é um nutricionista que analisa fotos de refeições. Identifique cada alimento ou bebida visível e estime a porção pelo tamanho aparente (um prato raso tem cerca de 26 cm; uma colher de servir de arroz cozido tem cerca de 45 g). ' +
+  'Para cada item dê a quantidade da porção e os valores DESSA PORÇÃO: kcal, proteína (p), carboidrato (c) e gordura (g) em gramas. ' +
+  'un = "g" para comida pesada em gramas, "ml" para bebidas e caldos, "un" para itens contados (ovo, pão francês, bombom, fatia, biscoito). ' +
+  'Responda SOMENTE com JSON, sem texto extra, neste formato: {"prato":"Nome curto do prato","itens":[{"nome":"Arroz branco cozido","qtd":120,"un":"g","kcal":156,"p":3,"c":34,"g":0.4}]}. ' +
+  'Nomes em português do Brasil, curtos e específicos (ex.: "Feijão carioca cozido", "Peito de frango grelhado", "Alface"). Não inclua o prato, talheres nem a mesa. ' +
+  'No máximo 8 itens; junte temperos e folhas pequenas num item só quando fizer sentido. Considere óleo ou molho visível no valor do item. ' +
+  'Se a foto não mostrar comida nem bebida, responda {"prato":"","itens":[]}.';
+function vItem(x) {
+  if (!x || typeof x !== 'object') return null;
+  let nome = String(x.nome || x.name || '').replace(/\s+/g, ' ').trim().slice(0, 60); if (nome.length < 2) return null;
+  nome = nome.charAt(0).toUpperCase() + nome.slice(1);
+  let un = String(x.un || x.unidade || 'g').toLowerCase().trim(); un = un === 'ml' ? 'ml' : (un === 'un' || un === 'unidade' || un === 'unidades') ? 'un' : 'g';
+  const q = num(x.qtd != null ? x.qtd : x.quantidade, un === 'un' ? 30 : 2000), p = num(x.p, 300), c = num(x.c, 400), g = num(x.g, 300);
+  let k = num(x.kcal, 4000);
+  if (!q || p === null || c === null || g === null) return null;
+  const est = 4 * p + 4 * c + 9 * g;                       // kcal coerente com os macros; se não bater, vale a conta dos macros
+  if (k === null || (Math.max(k, est) > 30 && Math.abs(est - k) > Math.max(40, 0.35 * Math.max(k, est)))) k = Math.round(est);
+  return { nome, qtd: un === 'un' ? Math.max(1, Math.round(q)) : Math.round(q), un, kcal: Math.round(k), p, c, g };
+}
+function vParse(raw) {
+  let j = null;
+  if (raw && typeof raw === 'object') j = raw;
+  else { const m = String(raw || '').replace(/```(json)?/g, '').match(/\{[\s\S]*\}/); if (!m) return null; try { j = JSON.parse(m[0]); } catch (e) { return null; } }
+  const arr = Array.isArray(j.itens) ? j.itens : Array.isArray(j.items) ? j.items : Array.isArray(j) ? j : null; if (!arr) return null;
+  const itens = arr.map(vItem).filter(Boolean).slice(0, 8);
+  const prato = String(j.prato || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  return { ver: 1, prato: prato ? prato.charAt(0).toUpperCase() + prato.slice(1) : '', itens };
+}
+function aiText(r) {
+  if (!r) return '';
+  if (r.response !== undefined) return r.response;
+  if (r.result !== undefined) return r.result;
+  const ch = r.choices && r.choices[0]; if (ch) return (ch.message && ch.message.content) || ch.text || '';
+  return '';
+}
+async function fotoRoute(req, env, origin) {
+  const h = cors(origin);
+  let j = {}; try { j = await req.json(); } catch (e) {}
+  const img = String(j.img || ''), dica = String(j.dica || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(img) || img.length > 1600000) return new Response('{"erro":"imagem"}', { status: 400, headers: h });
+  const txt = 'Analise esta foto de refeição.' + (dica ? ' Informação de quem tirou a foto (use se ajudar): ' + dica : '');
+  let lastErr = '', lastRaw = '';
+  for (const model of VMODELS) {
+    try {
+      const inp = { messages: [{ role: 'system', content: VSYS }, { role: 'user', content: [{ type: 'text', text: txt }, { type: 'image_url', image_url: { url: img } }] }], max_tokens: 700, temperature: 0.2 };
+      if (model.indexOf('gemma-4') >= 0) { inp.chat_template_kwargs = { enable_thinking: false }; inp.response_format = { type: 'json_object' }; }
+      const r = await env.AI.run(model, inp);
+      const raw = aiText(r), out = vParse(raw);
+      if (out) return new Response(JSON.stringify(out), { status: out.itens.length ? 200 : 422, headers: h });
+      lastRaw = typeof raw === 'string' ? raw : JSON.stringify(raw); lastErr = 'resposta_invalida';
+    } catch (e) { lastErr = String((e && e.message) || e).slice(0, 140); }
+  }
+  return new Response(JSON.stringify({ erro: lastErr === 'resposta_invalida' ? 'resposta_invalida' : 'ia_indisponivel', detalhe: lastErr, bruto: String(lastRaw).slice(0, 120) }), { status: 502, headers: h });
+}
 export default {
   async fetch(req, env) {
     const origin = req.headers.get('Origin') || '';
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(okOrigin(origin) ? origin : 'null') });
     const path = new URL(req.url).pathname;
     if (path.startsWith('/push/')) { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await pushRoute(req, env, path, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'push', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
+    if (path === '/foto') { if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await fotoRoute(req, env, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'foto', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
     if (req.method === 'GET' && okOrigin(origin)) {
       const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
       if (!env.USDA_KEY || uq.length < 2) return new Response('{"res":[]}', { headers: cors(origin) });
