@@ -64,6 +64,15 @@ const b64uStr = s => b64u(new TextEncoder().encode(s));
 function okEndpoint(ep) {
   try { const u = new URL(ep); return u.protocol === 'https:' && PUSH_HOSTS.some(h => u.hostname === h || u.hostname.endsWith('.' + h) || u.hostname.endsWith('.notify.windows.com')); } catch (e) { return false; }
 }
+function tzOff(tz, t) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(t)).map(x => [x.type, x.value]));
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(t / 1000) * 1000;
+}
+function nextAt(hm, tz, now = Date.now()) {
+  const [h, m] = hm.split(':').map(Number), loc = new Date(now + tzOff(tz, now));
+  for (let add = 0; add < 3; add++) { let g = Date.UTC(loc.getUTCFullYear(), loc.getUTCMonth(), loc.getUTCDate() + add, h, m); g -= tzOff(tz, g - tzOff(tz, g)); if (g > now + 60000) return g; }
+  return now + 86400000;
+}
 async function hashHex(s) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join(''); }
 export class Push extends DurableObject {
   async keys() {
@@ -76,15 +85,20 @@ export class Push extends DurableObject {
     return k;
   }
   async schedule(ep, at) { await this.ctx.storage.put('ep', ep); await this.ctx.storage.setAlarm(at); return true; }
-  async cancel() { await this.ctx.storage.deleteAlarm(); return true; }
-  async alarm() { const ep = await this.ctx.storage.get('ep'); if (ep) await this.send(ep); }
-  async send(ep) {
+  async daily(ep, hm, tz) { await this.ctx.storage.put({ ep, hm, tz }); const at = nextAt(hm, tz); await this.ctx.storage.setAlarm(at); return at; }
+  async cancel() { await this.ctx.storage.deleteAlarm(); await this.ctx.storage.delete('hm'); return true; }
+  async alarm() {
+    const ep = await this.ctx.storage.get('ep'), hm = await this.ctx.storage.get('hm');
+    if (ep) await this.send(ep, hm ? 3600 : 60);
+    if (hm && await this.ctx.storage.get('ep')) await this.ctx.storage.setAlarm(nextAt(hm, (await this.ctx.storage.get('tz')) || 'UTC'));
+  }
+  async send(ep, ttl = 60) {
     const k = await this.env.PUSH.get(this.env.PUSH.idFromName('vapid-keys')).keys();
     const key = await crypto.subtle.importKey('jwk', k.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     const head = b64uStr(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
     const body = b64uStr(JSON.stringify({ aud: new URL(ep).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: 'https://pondusapp.pages.dev' }));
     const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(head + '.' + body));
-    const r = await fetch(ep, { method: 'POST', headers: { TTL: '60', Urgency: 'high', Authorization: 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + k.pub } });
+    const r = await fetch(ep, { method: 'POST', headers: { TTL: String(ttl), Urgency: ttl > 60 ? 'normal' : 'high', Authorization: 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + k.pub } });
     const txt = r.status >= 300 ? (await r.text()).slice(0, 160) : '';
     await this.ctx.storage.put('last', { at: Date.now(), status: r.status, txt });
     if (r.status === 404 || r.status === 410) await this.ctx.storage.delete('ep');
@@ -97,6 +111,14 @@ async function pushRoute(req, env, path, origin) {
   if (path === '/push/key') { const k = await env.PUSH.get(env.PUSH.idFromName('vapid-keys')).keys(); return new Response(JSON.stringify({ key: k.pub }), { headers: h }); }
   let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
   const ep = String(j.ep || ''); if (!okEndpoint(ep)) return new Response('{"erro":"endpoint"}', { status: 400, headers: h });
+  if (path === '/push/daily') {
+    const ds = env.PUSH.get(env.PUSH.idFromName((await hashHex(ep)) + ':daily'));
+    if (!j.on) { await ds.cancel(); return new Response('{"ok":true}', { headers: h }); }
+    const hm = String(j.hm || ''), tz = String(j.tz || 'UTC');
+    let tzOk = true; try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch (e) { tzOk = false; }
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(hm) || !tzOk) return new Response('{"erro":"hora"}', { status: 400, headers: h });
+    const at = await ds.daily(ep, hm, tz); return new Response(JSON.stringify({ ok: true, at }), { headers: h });
+  }
   const stub = env.PUSH.get(env.PUSH.idFromName(await hashHex(ep)));
   if (path === '/push/cancel') { await stub.cancel(); return new Response('{"ok":true}', { headers: h }); }
   if (path === '/push/test') { const r = await stub.send(ep); return new Response(JSON.stringify(r), { headers: h }); }
