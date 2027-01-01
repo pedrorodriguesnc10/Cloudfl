@@ -1,7 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
 // PondusApp - estimativa de macros por IA (Cloudflare Worker + Workers AI)
 // Não contém chave nenhuma. A IA vem da "binding" chamada AI (configurada no painel).
-const MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/llama-3.2-3b-instruct', '@cf/meta/llama-3-8b-instruct', '@cf/meta/llama-3.1-8b-instruct-fast', '@cf/meta/llama-3.3-70b-instruct-fp8-fast']; // tenta em ordem até um funcionar (os dois últimos são reservas que continuam ativas na Cloudflare)
+const MODELS = ['@cf/meta/llama-3.1-8b-instruct-fast', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/google/gemma-4-26b-a4b-it']; // tenta em ordem até um funcionar (jan/2027: os três seguem ativos; os antigos llama-3.1-8b, 3.2-3b e 3-8b foram aposentados pela Cloudflare em 2026)
+// Pedido no formato de cada modelo (o Gemma 4 precisa do raciocínio desligado e aceita JSON garantido)
+function aiIn(model, inp, json) { if (model.indexOf('gemma-4') >= 0) { inp.chat_template_kwargs = { enable_thinking: false }; if (json) inp.response_format = { type: 'json_object' }; } return inp; }
 const HOSTS = ['pondusapp.pages.dev', 'pedrorodriguesnc10.github.io'];   // só aceita pedidos do app (endereço novo + antigo durante a troca)
 const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto extra, neste formato exato: ' +
   '{"nome":"...","liquido":false,"kcal100":0,"p100":0,"c100":0,"g100":0,"peso_unidade_g":null}. ' +
@@ -43,10 +45,10 @@ function build(base, w) {
 async function unitWeight(env, q) {
   for (const model of MODELS) {
     try {
-      const r = await env.AI.run(model, { messages: [
+      const r = await env.AI.run(model, aiIn(model, { messages: [
         { role: 'system', content: 'Responda SOMENTE com JSON: {"por_unidade":true,"peso_g":0}. por_unidade=true se esse alimento é normalmente consumido contado em unidades (bombom, ovo, banana, biscoito, fatia de pão, lata, pedaço); peso_g = peso em gramas de UMA unidade típica. Se não é contado por unidade, por_unidade=false e peso_g=0. Exemplos: "bombom de chocolate" -> {"por_unidade":true,"peso_g":12}; "ovo cozido" -> {"por_unidade":true,"peso_g":50}; "arroz cozido" -> {"por_unidade":false,"peso_g":0}.' },
-        { role: 'user', content: 'Alimento: ' + q }], max_tokens: 40, temperature: 0.1 });
-      const raw = r && (r.response !== undefined ? r.response : r.result);
+        { role: 'user', content: 'Alimento: ' + q }], max_tokens: 40, temperature: 0.1 }, true));
+      const raw = aiText(r);
       const j = raw && typeof raw === 'object' ? raw : JSON.parse(String(raw).match(/\{[\s\S]*\}/)[0]);
       if (j.por_unidade === true || j.por_unidade === 'true') { const w = Number(j.peso_g); if (w >= 2 && w <= 600) return w; }
       return null;
@@ -105,16 +107,20 @@ async function pushRoute(req, env, path, origin) {
 }
 // ===== Foto do prato: IA de visão estima os alimentos e as porções =====
 const VMODELS = ['@cf/google/gemma-4-26b-a4b-it', '@cf/meta/llama-4-scout-17b-16e-instruct'];   // modelos com visão ativos na Cloudflare (dez/2026)
-const VSYS = 'Você é um nutricionista que analisa fotos de refeições. Identifique cada alimento ou bebida visível e estime a porção pelo tamanho aparente (um prato raso tem cerca de 26 cm; uma colher de servir de arroz cozido tem cerca de 45 g). ' +
+const VSYS = 'Você é um nutricionista que analisa fotos de refeições. Seu maior cuidado é NÃO deixar nenhum alimento de fora. ' +
+  'Passo 1, inventário: percorra a foto inteira, do centro até as bordas e os cantos, incluindo outras tigelas, pratinhos, copos e pedaços meio escondidos atrás ou embaixo de outros alimentos. ' +
+  'Liste cada alimento separado: cada tipo de carne, cada acompanhamento, cada salada, farofa, molho, pão e bebida é um item próprio. Nunca junte alimentos diferentes num item só (ex.: carne de porco e frango frito são dois itens; arroz e feijão são dois itens). ' +
+  'Quando houver vários pedaços iguais (2 pedaços de frango, 3 fatias de tomate), conte-os e coloque a contagem no nome, como "Frango frito (2 pedaços)". ' +
+  'Passo 2, porções: estime a porção de cada item pelo tamanho aparente (um prato raso tem cerca de 26 cm; uma colher de servir de arroz cozido tem cerca de 45 g; um filé de frango médio tem cerca de 120 g). ' +
   'Para cada item dê a quantidade da porção e os valores DESSA PORÇÃO: kcal, proteína (p), carboidrato (c) e gordura (g) em gramas. ' +
-  'un = "g" para comida pesada em gramas, "ml" para bebidas e caldos, "un" para itens contados (ovo, pão francês, bombom, fatia, biscoito). ' +
-  'Responda SOMENTE com JSON, sem texto extra, neste formato: {"prato":"Nome curto do prato","itens":[{"nome":"Arroz branco cozido","qtd":120,"un":"g","kcal":156,"p":3,"c":34,"g":0.4}]}. ' +
-  'Nomes em português do Brasil, curtos e específicos (ex.: "Feijão carioca cozido", "Peito de frango grelhado", "Alface"). Não inclua o prato, talheres nem a mesa. ' +
-  'No máximo 8 itens; junte temperos e folhas pequenas num item só quando fizer sentido. Considere óleo ou molho visível no valor do item. ' +
-  'Se a foto não mostrar comida nem bebida, responda {"prato":"","itens":[]}.';
+  'un = "g" para comida pesada em gramas, "ml" para bebidas e caldos, "un" para itens contados (ovo, pão francês, bombom, fatia, biscoito); para pedaços de carne use "g" com o peso total. ' +
+  'Considere óleo, fritura ou molho visível no valor do item. Não inclua o prato, talheres nem a mesa. Só junte num item temperos e folhas pequenas de enfeite. No máximo 12 itens. ' +
+  'Responda SOMENTE com JSON, sem texto extra, neste formato: {"visiveis":["arroz branco","feijão carioca","frango frito, 2 pedaços"],"prato":"Nome curto do prato","itens":[{"nome":"Arroz branco cozido","qtd":120,"un":"g","kcal":156,"p":3,"c":34,"g":0.4}]}. ' +
+  'Todo alimento de "visiveis" precisa aparecer em "itens". Nomes em português do Brasil, curtos e específicos (ex.: "Feijão carioca cozido", "Peito de frango grelhado", "Alface"). ' +
+  'Se a foto não mostrar comida nem bebida, responda {"visiveis":[],"prato":"","itens":[]}.';
 function vItem(x) {
   if (!x || typeof x !== 'object') return null;
-  let nome = String(x.nome || x.name || '').replace(/\s+/g, ' ').trim().slice(0, 60); if (nome.length < 2) return null;
+  let nome = String(x.nome || x.name || '').replace(/\s+/g, ' ').trim().slice(0, 70); if (nome.length < 2) return null;
   nome = nome.charAt(0).toUpperCase() + nome.slice(1);
   let un = String(x.un || x.unidade || 'g').toLowerCase().trim(); un = un === 'ml' ? 'ml' : (un === 'un' || un === 'unidade' || un === 'unidades') ? 'un' : 'g';
   const q = num(x.qtd != null ? x.qtd : x.quantidade, un === 'un' ? 30 : 2000), p = num(x.p, 300), c = num(x.c, 400), g = num(x.g, 300);
@@ -129,7 +135,7 @@ function vParse(raw) {
   if (raw && typeof raw === 'object') j = raw;
   else { const m = String(raw || '').replace(/```(json)?/g, '').match(/\{[\s\S]*\}/); if (!m) return null; try { j = JSON.parse(m[0]); } catch (e) { return null; } }
   const arr = Array.isArray(j.itens) ? j.itens : Array.isArray(j.items) ? j.items : Array.isArray(j) ? j : null; if (!arr) return null;
-  const itens = arr.map(vItem).filter(Boolean).slice(0, 8);
+  const itens = arr.map(vItem).filter(Boolean).slice(0, 12);
   const prato = String(j.prato || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   return { ver: 1, prato: prato ? prato.charAt(0).toUpperCase() + prato.slice(1) : '', itens };
 }
@@ -145,12 +151,11 @@ async function fotoRoute(req, env, origin) {
   let j = {}; try { j = await req.json(); } catch (e) {}
   const img = String(j.img || ''), dica = String(j.dica || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(img) || img.length > 1600000) return new Response('{"erro":"imagem"}', { status: 400, headers: h });
-  const txt = 'Analise esta foto de refeição.' + (dica ? ' Informação de quem tirou a foto (use se ajudar): ' + dica : '');
+  const txt = 'Analise esta foto de refeição e liste todos os alimentos, um por um.' + (dica ? ' Informação de quem tirou a foto (use se ajudar): ' + dica : '');
   let lastErr = '', lastRaw = '';
   for (const model of VMODELS) {
     try {
-      const inp = { messages: [{ role: 'system', content: VSYS }, { role: 'user', content: [{ type: 'text', text: txt }, { type: 'image_url', image_url: { url: img } }] }], max_tokens: 700, temperature: 0.2 };
-      if (model.indexOf('gemma-4') >= 0) { inp.chat_template_kwargs = { enable_thinking: false }; inp.response_format = { type: 'json_object' }; }
+      const inp = aiIn(model, { messages: [{ role: 'system', content: VSYS }, { role: 'user', content: [{ type: 'text', text: txt }, { type: 'image_url', image_url: { url: img } }] }], max_tokens: 1400, temperature: 0.2 }, true);
       const r = await env.AI.run(model, inp);
       const raw = aiText(r), out = vParse(raw);
       if (out) return new Response(JSON.stringify(out), { status: out.itens.length ? 200 : 422, headers: h });
@@ -170,8 +175,9 @@ export default {
       const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
       if (!env.USDA_KEY || uq.length < 2) return new Response('{"res":[]}', { headers: cors(origin) });
       try {
-        const en = await env.AI.run(MODELS[0], { messages: [{ role: 'system', content: 'Traduza o nome do alimento para inglês (termo curto, como no banco USDA). Responda só com o termo.' }, { role: 'user', content: uq }], max_tokens: 20, temperature: 0 });
-        const term = String((en && (en.response || en.result)) || uq).replace(/[^\w ,'-]/g, ' ').trim().slice(0, 60) || uq;
+        let en = '';
+        for (const model of MODELS) { try { en = aiText(await env.AI.run(model, aiIn(model, { messages: [{ role: 'system', content: 'Traduza o nome do alimento para inglês (termo curto, como no banco USDA). Responda só com o termo.' }, { role: 'user', content: uq }], max_tokens: 20, temperature: 0 }, false))); if (en) break; } catch (e) { /* tenta o próximo modelo */ } }
+        const term = String(typeof en === 'string' && en ? en : uq).replace(/[^\w ,'-]/g, ' ').trim().slice(0, 60) || uq;
         const r = await fetch('https://api.nal.usda.gov/fdc/v1/foods/search?api_key=' + env.USDA_KEY + '&pageSize=10&dataType=Foundation,SR%20Legacy&query=' + encodeURIComponent(term));
         const j = await r.json(), res = [];
         for (const f of (j.foods || [])) {
@@ -189,8 +195,8 @@ export default {
     let lastErr = '', lastRaw = '';
     for (const model of MODELS) {
       try {
-        const r = await env.AI.run(model, { messages: [{ role: 'system', content: SYS }, { role: 'user', content: 'Alimento: ' + q }], max_tokens: 120, temperature: 0.1 });
-        const raw = r && (r.response !== undefined ? r.response : r.result);
+        const r = await env.AI.run(model, aiIn(model, { messages: [{ role: 'system', content: SYS }, { role: 'user', content: 'Alimento: ' + q }], max_tokens: 120, temperature: 0.1 }, true));
+        const raw = aiText(r);
         let out = parse(raw);
         if (out && !out.peso && !out.ml) { const w = await unitWeight(env, q); if (w) out = build(out, w); }
         if (out) return new Response(JSON.stringify(out), { headers: cors(origin) });
