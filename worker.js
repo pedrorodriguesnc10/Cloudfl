@@ -4,7 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 const MODELS = ['@cf/meta/llama-3.1-8b-instruct-fast', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/google/gemma-4-26b-a4b-it']; // tenta em ordem até um funcionar (jan/2027: os três seguem ativos; os antigos llama-3.1-8b, 3.2-3b e 3-8b foram aposentados pela Cloudflare em 2026)
 // Pedido no formato de cada modelo (o Gemma 4 precisa do raciocínio desligado e aceita JSON garantido)
 function aiIn(model, inp, json) { if (model.indexOf('gemma-4') >= 0) { inp.chat_template_kwargs = { enable_thinking: false }; if (json) inp.response_format = { type: 'json_object' }; } return inp; }
-const HOSTS = ['pondusapp.pages.dev', 'pedrorodriguesnc10.github.io'];   // só aceita pedidos do app (endereço novo + antigo durante a troca)
+const HOSTS = ['pondusapp.pages.dev'];   // só aceita pedidos do app (o endereço antigo no GitHub Pages saiu em jan/2027)
 const SYS = 'Você é um nutricionista. Responda SOMENTE com JSON, sem texto extra, neste formato exato: ' +
   '{"nome":"...","liquido":false,"kcal100":0,"p100":0,"c100":0,"g100":0,"peso_unidade_g":null}. ' +
   'Todos os valores nutricionais são por 100 g (ou por 100 ml se liquido=true), como na tabela nutricional de um rótulo: kcal100 em quilocalorias; p100, c100, g100 = proteína, carboidrato e gordura em gramas. ' +
@@ -22,6 +22,18 @@ function cors(origin) {
 function okOrigin(o) {
   try { const h = new URL(o).hostname; return HOSTS.indexOf(h) >= 0 || /^[a-z0-9-]+\.pondusapp\.pages\.dev$/.test(h); } catch (e) { return false; }   // + versões de teste do próprio projeto (ramo.pondusapp.pages.dev)
 }
+// ===== Limites de uso por endereço IP (o cabeçalho Origin pode ser falsificado fora do navegador) =====
+// [por dia (UTC), por minuto]. Generosos para uma casa ou academia no mesmo IP; cortam scripts que repetem pedidos.
+const LIM = { ai: [200, 20], usda: [200, 30], foto: [30, 4], push: [600, 60], cat: [300, 30] };
+const ADM_MAX = { hora: 5, dia: 20, todos: 100 };   // erros de chave de admin: por IP por hora, por IP por dia, no total por dia
+const dayUTC = t => new Date(t).toISOString().slice(0, 10);
+async function limStub(env, req) { const ip = req.headers.get('CF-Connecting-IP') || req.headers.get('X-Forwarded-For') || 'sem-ip'; return env.PUSH.get(env.PUSH.idFromName('lim:' + (await hashHex('pafit:' + ip)))); }
+async function allow(env, req, kind) {
+  const [perDay, perMin] = LIM[kind];
+  try { return await (await limStub(env, req)).hit(kind, dayUTC(Date.now()), perDay, perMin); }
+  catch (e) { console.log('limite indisponivel', kind, String(e && e.message || e)); return true; }   // se o contador falhar, o app continua funcionando
+}
+const tooMany = origin => new Response('{"erro":"limite"}', { status: 429, headers: Object.assign(cors(origin), { 'Retry-After': '60' }) });
 function num(v, max) { const n = Number(String(v).replace(',', '.')); return isFinite(n) && n >= 0 && n <= max ? Math.round(n * 10) / 10 : null; }
 function parse(txt) {
   let j = null;
@@ -105,6 +117,26 @@ export class Push extends DurableObject {
     return { status: r.status, txt };
   }
   async last() { return (await this.ctx.storage.get('last')) || null; }
+  // contador de uso (um objeto por IP, guardado com hash; zera a cada dia UTC)
+  async hit(kind, day, perDay, perMin) {
+    const min = Math.floor(Date.now() / 60000);
+    let s = (await this.ctx.storage.get('lim')) || {};
+    if (s.d !== day) s = { d: day };
+    const k = s[kind] || (s[kind] = { n: 0, m: min, c: 0 });
+    if (k.m !== min) { k.m = min; k.c = 0; }
+    if (k.n >= perDay || k.c >= perMin) return false;
+    k.n++; k.c++; await this.ctx.storage.put('lim', s); return true;
+  }
+  // tentativas erradas da chave de admin
+  async admState(day, hour) {
+    const a = (await this.ctx.storage.get('adm')) || {};
+    return { hora: a.h === hour ? a.hn || 0 : 0, dia: a.d === day ? a.dn || 0 : 0 };
+  }
+  async admFail(day, hour) {
+    const a = (await this.ctx.storage.get('adm')) || {};
+    if (a.h !== hour) { a.h = hour; a.hn = 0; } if (a.d !== day) { a.d = day; a.dn = 0; }
+    a.hn++; a.dn++; await this.ctx.storage.put('adm', a); return a;
+  }
   async catGet() { return (await this.ctx.storage.get('cat')) || { v: 0, eq: [], ex: [] }; }
   async catPut(c) { c.v = Date.now(); await this.ctx.storage.put('cat', c); return c.v; }
 }
@@ -116,24 +148,29 @@ const catId = v => /^c_[a-z0-9_]{2,40}$/.test(String(v)) ? String(v) : '';
 function catClean(c) {
   const eq = (Array.isArray(c && c.eq) ? c.eq : []).slice(0, 200).map(e => ({ id: catId(e.id), pt: catTxt(e.pt, 60), en: catTxt(e.en, 60), g: CAT_GROUPS.includes(e.g) ? e.g : 'maq' })).filter(e => e.id && e.pt);
   const ex = (Array.isArray(c && c.ex) ? c.ex : []).slice(0, 500).map(x => ({ id: catId(x.id), pt: catTxt(x.pt, 80), en: catTxt(x.en, 80), m: CAT_MUS.includes(x.m) ? x.m : '', sec: (Array.isArray(x.sec) ? x.sec : []).filter(m => CAT_MUS.includes(m) && m !== x.m).slice(0, 4),
-    pat: /^[a-z_]{2,20}$/.test(String(x.pat)) ? x.pat : '', mec: x.mec === 'C' ? 'C' : 'I', eq: (Array.isArray(x.eq) ? x.eq : []).map(q => String(q)).filter(q => /^[a-z0-9_]{2,40}$/.test(q)).slice(0, 4), lv: [1, 2, 3].includes(+x.lv) ? +x.lv : 1, uni: x.uni ? 1 : 0 })).filter(x => x.id && x.pt && x.m && x.pat && x.eq.length);
+    pat: /^[a-z_]{2,20}$/.test(String(x.pat)) ? x.pat : '', mec: x.mec === 'C' ? 'C' : 'I', eq: (Array.isArray(x.eq) ? x.eq : []).map(q => String(q)).filter(q => /^[a-z0-9_]{2,40}$/.test(q)).slice(0, 4), lv: [1, 2, 3].includes(+x.lv) ? +x.lv : 1, uni: x.uni ? 1 : 0, hid: x.hid ? 1 : 0 })).filter(x => x.id && x.pt && x.m && x.pat && x.eq.length);
   return { eq, ex };
 }
 async function catRoute(req, env, path, origin) {
   const h = cors(origin), stub = env.PUSH.get(env.PUSH.idFromName('catalog'));
-  if (path === '/cat' && req.method === 'GET') return new Response(JSON.stringify(await stub.catGet()), { headers: h });
+  if (path === '/cat' && req.method === 'GET') { if (!(await allow(env, req, 'cat'))) return tooMany(origin); return new Response(JSON.stringify(await stub.catGet()), { headers: h }); }
   if (path !== '/cat/put' || req.method !== 'POST') return new Response('{"erro":"nao_permitido"}', { status: 403, headers: h });
-  let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
   if (!env.ADMIN_KEY) return new Response('{"erro":"sem_chave_no_servidor"}', { status: 503, headers: h });
+  // limite de tentativas: se o contador não responder, recusa (aqui é melhor falhar fechado)
+  const now = Date.now(), day = dayUTC(now), hour = Math.floor(now / 3600000), me = await limStub(env, req), all = env.PUSH.get(env.PUSH.idFromName('adm-todos'));
+  const st = await me.admState(day, hour), tot = await all.admState(day, hour);
+  if (st.hora >= ADM_MAX.hora || st.dia >= ADM_MAX.dia || tot.dia >= ADM_MAX.todos) return new Response('{"erro":"tentativas"}', { status: 429, headers: Object.assign(h, { 'Retry-After': '3600' }) });
+  let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
   const a = new TextEncoder().encode(await hashHex(String(j.key || ''))), b = new TextEncoder().encode(await hashHex(env.ADMIN_KEY));
   let diff = a.length ^ b.length; for (let i = 0; i < Math.min(a.length, b.length); i++) diff |= a[i] ^ b[i];
-  if (diff) return new Response('{"erro":"chave"}', { status: 401, headers: h });
+  if (diff) { await me.admFail(day, hour); await all.admFail(day, hour); console.log('chave de admin errada'); return new Response('{"erro":"chave"}', { status: 401, headers: h }); }
   if (j.check) return new Response('{"ok":true}', { headers: h });
   const c = catClean(j.cat), v = await stub.catPut(c);
   return new Response(JSON.stringify({ ok: true, v, n: c.eq.length + c.ex.length }), { headers: h });
 }
 async function pushRoute(req, env, path, origin) {
   const h = cors(origin);
+  if (!(await allow(env, req, 'push'))) return tooMany(origin);
   if (path === '/push/key') { const k = await env.PUSH.get(env.PUSH.idFromName('vapid-keys')).keys(); return new Response(JSON.stringify({ key: k.pub }), { headers: h }); }
   let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
   const ep = String(j.ep || ''); if (!okEndpoint(ep)) return new Response('{"erro":"endpoint"}', { status: 400, headers: h });
@@ -210,19 +247,21 @@ async function fotoRoute(req, env, origin) {
       lastRaw = typeof raw === 'string' ? raw : JSON.stringify(raw); lastErr = 'resposta_invalida';
     } catch (e) { lastErr = String((e && e.message) || e).slice(0, 140); }
   }
-  return new Response(JSON.stringify({ erro: lastErr === 'resposta_invalida' ? 'resposta_invalida' : 'ia_indisponivel', detalhe: lastErr, bruto: String(lastRaw).slice(0, 120) }), { status: 502, headers: h });
+  console.log('foto falhou', lastErr, String(lastRaw).slice(0, 120));   // detalhes só no registro do servidor, não na resposta
+  return new Response(JSON.stringify({ erro: lastErr === 'resposta_invalida' ? 'resposta_invalida' : 'ia_indisponivel' }), { status: 502, headers: h });
 }
 export default {
   async fetch(req, env) {
     const origin = req.headers.get('Origin') || '';
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(okOrigin(origin) ? origin : 'null') });
     const path = new URL(req.url).pathname;
-    if (path.startsWith('/push/')) { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await pushRoute(req, env, path, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'push', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
-    if (path === '/cat' || path === '/cat/put') { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await catRoute(req, env, path, origin); } catch (e) { return new Response('{"erro":"catalogo"}', { status: 500, headers: cors(origin) }); } }
-    if (path === '/foto') { if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await fotoRoute(req, env, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'foto', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
+    if (path.startsWith('/push/')) { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await pushRoute(req, env, path, origin); } catch (e) { console.log('push falhou', String(e && e.message || e).slice(0, 140)); return new Response('{"erro":"push"}', { status: 500, headers: cors(origin) }); } }
+    if (path === '/cat' || path === '/cat/put') { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await catRoute(req, env, path, origin); } catch (e) { console.log('catalogo falhou', String(e && e.message || e).slice(0, 140)); return new Response('{"erro":"catalogo"}', { status: 500, headers: cors(origin) }); } }
+    if (path === '/foto') { if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); if (!(await allow(env, req, 'foto'))) return tooMany(origin); try { return await fotoRoute(req, env, origin); } catch (e) { console.log('foto falhou', String(e && e.message || e).slice(0, 140)); return new Response('{"erro":"foto"}', { status: 500, headers: cors(origin) }); } }
     if (req.method === 'GET' && okOrigin(origin)) {
       const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
       if (!env.USDA_KEY || uq.length < 2) return new Response('{"res":[]}', { headers: cors(origin) });
+      if (!(await allow(env, req, 'usda'))) return tooMany(origin);
       try {
         let en = '';
         for (const model of MODELS) { try { en = aiText(await env.AI.run(model, aiIn(model, { messages: [{ role: 'system', content: 'Traduza o nome do alimento para inglês (termo curto, como no banco USDA). Responda só com o termo.' }, { role: 'user', content: uq }], max_tokens: 20, temperature: 0 }, false))); if (en) break; } catch (e) { /* tenta o próximo modelo */ } }
@@ -241,6 +280,7 @@ export default {
     if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') });
     let q = ''; try { q = String((await req.json()).q || '').trim().slice(0, 120); } catch (e) {}
     if (q.length < 2) return new Response('{"erro":"consulta_vazia"}', { status: 400, headers: cors(origin) });
+    if (!(await allow(env, req, 'ai'))) return tooMany(origin);
     let lastErr = '', lastRaw = '';
     for (const model of MODELS) {
       try {
@@ -253,6 +293,7 @@ export default {
         lastErr = 'resposta_invalida';
       } catch (e) { lastErr = String((e && e.message) || e).slice(0, 140); }
     }
-    return new Response(JSON.stringify({ erro: lastErr === 'resposta_invalida' ? 'resposta_invalida' : 'ia_indisponivel', detalhe: lastErr, bruto: String(lastRaw).slice(0, 120) }), { status: 502, headers: cors(origin) });
+    console.log('texto falhou', lastErr, String(lastRaw).slice(0, 120));
+    return new Response(JSON.stringify({ erro: lastErr === 'resposta_invalida' ? 'resposta_invalida' : 'ia_indisponivel' }), { status: 502, headers: cors(origin) });
   }
 };
