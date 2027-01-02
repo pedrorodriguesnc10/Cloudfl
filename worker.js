@@ -105,6 +105,32 @@ export class Push extends DurableObject {
     return { status: r.status, txt };
   }
   async last() { return (await this.ctx.storage.get('last')) || null; }
+  async catGet() { return (await this.ctx.storage.get('cat')) || { v: 0, eq: [], ex: [] }; }
+  async catPut(c) { c.v = Date.now(); await this.ctx.storage.put('cat', c); return c.v; }
+}
+// ===== Catálogo extra (aparelhos e exercícios cadastrados pelo criador para todos os usuários) =====
+const CAT_GROUPS = ['maq', 'polia', 'livre', 'banco', 'infra', 'pc'];
+const CAT_MUS = ['peito', 'costas', 'ombros', 'trapezio', 'biceps', 'triceps', 'antebraco', 'quadriceps', 'posteriores', 'gluteos', 'panturrilha', 'abdomen'];
+const catTxt = (v, n) => String(v == null ? '' : v).replace(/[|'"\\<>\n\r\t]/g, ' ').trim().slice(0, n);
+const catId = v => /^c_[a-z0-9_]{2,40}$/.test(String(v)) ? String(v) : '';
+function catClean(c) {
+  const eq = (Array.isArray(c && c.eq) ? c.eq : []).slice(0, 200).map(e => ({ id: catId(e.id), pt: catTxt(e.pt, 60), en: catTxt(e.en, 60), g: CAT_GROUPS.includes(e.g) ? e.g : 'maq' })).filter(e => e.id && e.pt);
+  const ex = (Array.isArray(c && c.ex) ? c.ex : []).slice(0, 500).map(x => ({ id: catId(x.id), pt: catTxt(x.pt, 80), en: catTxt(x.en, 80), m: CAT_MUS.includes(x.m) ? x.m : '', sec: (Array.isArray(x.sec) ? x.sec : []).filter(m => CAT_MUS.includes(m) && m !== x.m).slice(0, 4),
+    pat: /^[a-z_]{2,20}$/.test(String(x.pat)) ? x.pat : '', mec: x.mec === 'C' ? 'C' : 'I', eq: (Array.isArray(x.eq) ? x.eq : []).map(q => String(q)).filter(q => /^[a-z0-9_]{2,40}$/.test(q)).slice(0, 4), lv: [1, 2, 3].includes(+x.lv) ? +x.lv : 1, uni: x.uni ? 1 : 0 })).filter(x => x.id && x.pt && x.m && x.pat && x.eq.length);
+  return { eq, ex };
+}
+async function catRoute(req, env, path, origin) {
+  const h = cors(origin), stub = env.PUSH.get(env.PUSH.idFromName('catalog'));
+  if (path === '/cat' && req.method === 'GET') return new Response(JSON.stringify(await stub.catGet()), { headers: h });
+  if (path !== '/cat/put' || req.method !== 'POST') return new Response('{"erro":"nao_permitido"}', { status: 403, headers: h });
+  let j = {}; try { j = JSON.parse(await req.text()); } catch (e) {}
+  if (!env.ADMIN_KEY) return new Response('{"erro":"sem_chave_no_servidor"}', { status: 503, headers: h });
+  const a = new TextEncoder().encode(await hashHex(String(j.key || ''))), b = new TextEncoder().encode(await hashHex(env.ADMIN_KEY));
+  let diff = a.length ^ b.length; for (let i = 0; i < Math.min(a.length, b.length); i++) diff |= a[i] ^ b[i];
+  if (diff) return new Response('{"erro":"chave"}', { status: 401, headers: h });
+  if (j.check) return new Response('{"ok":true}', { headers: h });
+  const c = catClean(j.cat), v = await stub.catPut(c);
+  return new Response(JSON.stringify({ ok: true, v, n: c.eq.length + c.ex.length }), { headers: h });
 }
 async function pushRoute(req, env, path, origin) {
   const h = cors(origin);
@@ -192,6 +218,7 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(okOrigin(origin) ? origin : 'null') });
     const path = new URL(req.url).pathname;
     if (path.startsWith('/push/')) { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await pushRoute(req, env, path, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'push', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
+    if (path === '/cat' || path === '/cat/put') { if (!okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await catRoute(req, env, path, origin); } catch (e) { return new Response('{"erro":"catalogo"}', { status: 500, headers: cors(origin) }); } }
     if (path === '/foto') { if (req.method !== 'POST' || !okOrigin(origin)) return new Response('{"erro":"nao_permitido"}', { status: 403, headers: cors('null') }); try { return await fotoRoute(req, env, origin); } catch (e) { return new Response(JSON.stringify({ erro: 'foto', detalhe: String(e && e.message || e).slice(0, 140) }), { status: 500, headers: cors(origin) }); } }
     if (req.method === 'GET' && okOrigin(origin)) {
       const uq = (new URL(req.url).searchParams.get('usda') || '').trim().slice(0, 80);
